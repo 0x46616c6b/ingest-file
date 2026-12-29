@@ -124,6 +124,7 @@ Every worker thread starts a listener of its own the first time it converts a do
 - Each listener keeps a LibreOffice process in memory, so a worker holds as many of them as jobs it runs at once (`procrastinate worker --concurrency`). They are stopped when the worker exits.
 - If a thread's listener can't be started at all, that thread spawns LibreOffice per document instead, and logs a warning once.
 - If a listener stops answering, the worker logs a warning and falls back to spawning LibreOffice for that document, and the listener is replaced for the next one. A document LibreOffice can't convert fails right away, as spawning would fail the same way.
+- If a conversion runs into `INGESTORS_CONVERT_TIMEOUT`, the document is converted to UTF-8 text and that text to PDF, each step by spawning LibreOffice with the same timeout. Some large documents load fine but never finish their PDF layout: this way they lose layout and images in the preview, but their text is searchable. A document LibreOffice can't load fails without this fallback, its text import would take garbage.
 
 The docker image has unoserver installed. Elsewhere, it has to be installed for the Python that has LibreOffice's `uno` bindings, see `Dockerfile.base`.
 

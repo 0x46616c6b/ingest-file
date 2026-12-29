@@ -10,17 +10,21 @@ import xmlrpc.client
 from tempfile import mkdtemp
 from unittest.mock import MagicMock, patch
 
+import pymupdf
 from followthemoney import model
 
 from ingestors.exc import ProcessingException
 from ingestors.support.convert import (
     JEMALLOC_CONF,
     LISTENER_GRACE,
+    TEXT_FILTER,
+    ConversionTimeout,
     DocumentConvertSupport,
     InlineUnoserver,
     SpawnProfiles,
     UnoserverUnavailable,
     run_soffice,
+    settings,
 )
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "doc.doc")
@@ -63,6 +67,18 @@ def spawn_pdf(cmd, timeout):
     outdir = cmd[cmd.index("--outdir") + 1]
     with open(os.path.join(outdir, "doc.pdf"), "wb") as fh:
         fh.write(b"%PDF-1.4 fake")
+
+
+def spawn_text(cmd, timeout):
+    """`run_soffice` for a document whose PDF export never finishes: it times
+    out on that, but converts it to text and the text to PDF."""
+    outdir = cmd[cmd.index("--outdir") + 1]
+    convert_to = cmd[cmd.index("--convert-to") + 1]
+    if convert_to == "pdf" and f"--infilter={TEXT_FILTER}" not in cmd:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    extension = convert_to.split(":", 1)[0]
+    with open(os.path.join(outdir, f"doc.{extension}"), "wb") as fh:
+        fh.write(b"%PDF-1.4 fake" if extension == "pdf" else b"text")
 
 
 def make_support():
@@ -116,12 +132,31 @@ class UnoserverConvertTest(unittest.TestCase):
         # invocation path; retrying via spawn would just fail slower.
         support = make_support()
         support._document_to_pdf_spawn = MagicMock()
+        support._document_to_text_pdf = MagicMock()
         proxy = MagicMock()
         proxy.convert.side_effect = xmlrpc.client.Fault(1, "Cannot open document")
         with patch("xmlrpc.client.ServerProxy", return_value=proxy):
             with self.assertRaises(ProcessingException):
                 support._document_to_pdf(self.tmpdir, FIXTURE, "entity", timeout=5)
         support._document_to_pdf_spawn.assert_not_called()
+        support._document_to_text_pdf.assert_not_called()
+
+    @patch.object(InlineUnoserver, "start", autospec=True, side_effect=fake_start)
+    def test_listener_timeout_falls_back_to_text(self, start):
+        """A listener that runs into its conversion timeout answers with a
+        fault: the document goes the plain text way, not to a spawned
+        LibreOffice that would time out the same."""
+        support = make_support()
+        support._document_to_pdf_spawn = MagicMock()
+        support._document_to_text_pdf = MagicMock(return_value="text.pdf")
+        proxy = MagicMock()
+        # how unoserver's xmlrpc server reports a TimeoutError
+        proxy.convert.side_effect = xmlrpc.client.Fault(1, "<class 'TimeoutError'>:")
+        with patch("xmlrpc.client.ServerProxy", return_value=proxy):
+            out = support._document_to_pdf(self.tmpdir, FIXTURE, "entity", timeout=5)
+        self.assertEqual(out, "text.pdf")
+        support._document_to_pdf_spawn.assert_not_called()
+        support._document_to_text_pdf.assert_called_once()
 
     @patch.object(InlineUnoserver, "start", autospec=True, side_effect=fake_start)
     def test_output_path_unique_per_call(self, start):
@@ -292,6 +327,46 @@ class SpawnConvertTest(unittest.TestCase):
         prefix = "-env:UserInstallation=file://"
         self.assertTrue(first.startswith(prefix))
         self.assertTrue(os.path.isdir(first.removeprefix(prefix)))
+
+    @patch.object(InlineUnoserver, "ensure", return_value=None)
+    @patch("ingestors.support.convert.run_soffice", side_effect=spawn_text)
+    def test_timeout_falls_back_to_text(self, run, ensure):
+        """A document whose PDF export times out is converted to UTF-8 text,
+        and that text to PDF."""
+        out = self.support._document_to_pdf(self.tmpdir, FIXTURE, self.entity, 5)
+        with open(out, "rb") as fh:
+            self.assertEqual(fh.read(), b"%PDF-1.4 fake")
+        pdf, txt, txtpdf = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(pdf[-1], FIXTURE)
+        self.assertEqual(txt[txt.index("--convert-to") + 1], f"txt:{TEXT_FILTER}")
+        self.assertEqual(txt[-1], FIXTURE)
+        self.assertIn(f"--infilter={TEXT_FILTER}", txtpdf)
+        self.assertTrue(txtpdf[-1].endswith(".txt"))
+
+    @patch.object(InlineUnoserver, "ensure", return_value=None)
+    @patch(
+        "ingestors.support.convert.run_soffice",
+        side_effect=subprocess.CalledProcessError(1, "soffice"),
+    )
+    def test_failure_does_not_fall_back(self, run, ensure):
+        """LibreOffice's text import takes corrupt files too, and would index
+        garbage: only a timeout goes the text way."""
+        with self.assertRaises(ProcessingException) as ctx:
+            self.support._document_to_pdf(self.tmpdir, FIXTURE, self.entity, 5)
+        self.assertNotIsInstance(ctx.exception, ConversionTimeout)
+        run.assert_called_once()
+
+    @unittest.skipUnless(
+        os.path.exists(settings.soffice_bin),
+        "integration: needs LibreOffice (the docker image)",
+    )
+    def test_integration_text_pdf(self):
+        out = self.support._document_to_text_pdf(self.tmpdir, FIXTURE, self.entity, 60)
+        with open(out, "rb") as fh:
+            self.assertTrue(fh.read(5).startswith(b"%PDF-"))
+        with pymupdf.open(out) as pdf:
+            text = "".join(page.get_text() for page in pdf)
+        self.assertIn("This is a sample Microsoft Word Document.", text)
 
     def test_profile_is_not_shared_at_once(self):
         """LibreOffice hands its document to another one running on the same

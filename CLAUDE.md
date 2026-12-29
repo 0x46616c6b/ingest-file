@@ -194,7 +194,9 @@ Settings managed via `ingestors/settings.py` using Pydantic. Environment variabl
   document. Listeners run LibreOffice on jemalloc (`LD_PRELOAD`, `libjemalloc2`
   in the base image): on glibc's malloc a kept LibreOffice grows with every
   document. Spawning reuses a profile per concurrent conversion
-  (`SpawnProfiles`), a fresh one makes LibreOffice start twice
+  (`SpawnProfiles`), a fresh one makes LibreOffice start twice.
+  A conversion that times out (not one that fails) is retried as document ->
+  UTF-8 text -> PDF (`_document_to_text_pdf`), spawned: searchable, no layout
 - `INGESTORS_OCR_TIMEOUT` - Tesseract recognition timeout per image (default: 300s,
   0 for no limit). A timed out image yields no text and is not cached. Tesseract
   only checks it between recognition steps, layout analysis can overrun it

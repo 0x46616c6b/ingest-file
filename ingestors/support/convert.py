@@ -37,11 +37,16 @@ LISTENER_GRACE = 30
 # running listeners grow with every convert call; jemalloc, set up like this,
 # frees it up.
 JEMALLOC_CONF = "background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"
+TEXT_FILTER = "Text (encoded):UTF8"
 
 
 class UnoserverUnavailable(Exception):
     """A listener cannot be reached, started, or is wedged past the conversion
     timeout. Callers spawn LibreOffice instead."""
+
+
+class ConversionTimeout(ProcessingException):
+    """LibreOffice did not finish the conversion within the timeout."""
 
 
 def free_ports(count):
@@ -282,22 +287,46 @@ class DocumentConvertSupport(CacheSupport, TempFileSupport):
         self, unique_tmpdir, file_path, entity, timeout=settings.convert_timeout
     ):
         """Converts an office document to PDF through this thread's unoserver
-        listener (`InlineUnoserver`), spawning LibreOffice if there is none."""
+        listener (`InlineUnoserver`), spawning LibreOffice if there is none.
+        A conversion that times out is retried via plain text
+        (`_document_to_text_pdf`)."""
         listener = InlineUnoserver.for_thread()
         uri = listener.ensure(timeout)
-        if uri:
-            try:
-                return self._document_to_pdf_unoserver(
-                    uri, unique_tmpdir, file_path, entity, timeout + LISTENER_GRACE
-                )
-            except UnoserverUnavailable as exc:
-                # it died or is wedged: the next document gets a fresh one
-                listener.stop()
-                log.warning(
-                    "unoserver unavailable (%s), falling back to LibreOffice spawn",
-                    exc,
-                )
-        return self._document_to_pdf_spawn(unique_tmpdir, file_path, entity, timeout)
+        try:
+            if uri:
+                try:
+                    return self._document_to_pdf_unoserver(
+                        uri, unique_tmpdir, file_path, entity, timeout + LISTENER_GRACE
+                    )
+                except UnoserverUnavailable as exc:
+                    # it died or is wedged: the next document gets a fresh one
+                    listener.stop()
+                    log.warning(
+                        "unoserver unavailable (%s), falling back to LibreOffice spawn",
+                        exc,
+                    )
+            return self._document_to_pdf_spawn(
+                unique_tmpdir, file_path, entity, timeout
+            )
+        except ConversionTimeout:
+            log.warning(
+                "PDF conversion of [%s] timed out, falling back to plain text", entity
+            )
+            return self._document_to_text_pdf(unique_tmpdir, file_path, entity, timeout)
+
+    def _document_to_text_pdf(self, unique_tmpdir, file_path, entity, timeout):
+        """Converts an office document to UTF-8 text and that to PDF. Some large
+        documents load fine but never finish their PDF layout: the text PDF
+        loses layout and images, but is searchable. Only for timeouts, a
+        document LibreOffice can't load would come back as garbage."""
+        txt_file = self._spawn_convert(
+            unique_tmpdir, file_path, f"txt:{TEXT_FILTER}", timeout
+        )
+        pdf_file = self._spawn_convert(
+            unique_tmpdir, txt_file, "pdf", timeout, infilter=TEXT_FILTER
+        )
+        log.info(f"Successfully converted {pdf_file} from plain text")
+        return pdf_file
 
     def _document_to_pdf_unoserver(
         self, uri, unique_tmpdir, file_path, entity, timeout
@@ -334,6 +363,9 @@ class DocumentConvertSupport(CacheSupport, TempFileSupport):
                 None,
             )
         except xmlrpc.client.Fault as exc:
+            # the listener ran into its --conversion-timeout and exits
+            if "TimeoutError" in exc.faultString:
+                raise ConversionTimeout("PDF conversion timed out") from exc
             raise ProcessingException("Could not be converted to PDF") from exc
         except OSError as exc:
             raise UnoserverUnavailable(str(exc)) from exc
@@ -347,43 +379,51 @@ class DocumentConvertSupport(CacheSupport, TempFileSupport):
     ):
         """Converts an office document to PDF by spawning a LibreOffice process
         per document."""
-        file_name = entity_filename(entity)
         log.info("Converting [%s] to PDF", entity)
+        out_file = self._spawn_convert(unique_tmpdir, file_path, "pdf", timeout)
+        log.info(f"Successfully converted {out_file}")
+        return out_file
 
-        # a fresh directory per call: the PDF is found by listing it
-        pdf_output_dir = tempfile.mkdtemp(dir=unique_tmpdir)
-        try:
-            with SpawnProfiles.borrow() as profile:
-                cmd = [
-                    settings.soffice_bin,
-                    "-env:UserInstallation=file://{}".format(profile),
-                    "--nologo",
-                    "--headless",
-                    "--nocrashreport",
-                    "--nodefault",
-                    "--norestore",
-                    "--nolockcheck",
-                    "--invisible",
-                    "--convert-to",
-                    "pdf",
-                    "--outdir",
-                    pdf_output_dir,
-                    file_path,
-                ]
-                log.info(f"Starting LibreOffice: {cmd} with timeout {timeout}")
-                try:
-                    run_soffice(cmd, timeout)
-                except Exception as e:
-                    raise ProcessingException("Could not be converted to PDF") from e
+    def _spawn_convert(
+        self, unique_tmpdir, file_path, convert_to, timeout, infilter=None
+    ):
+        """Spawns LibreOffice to convert a file to `convert_to` (`--convert-to`).
+        Raises ConversionTimeout if it doesn't finish in time."""
+        extension = convert_to.split(":", 1)[0]
+        # a fresh directory per call: the output is found by listing it
+        output_dir = tempfile.mkdtemp(dir=unique_tmpdir)
+        with SpawnProfiles.borrow() as profile:
+            cmd = [
+                settings.soffice_bin,
+                "-env:UserInstallation=file://{}".format(profile),
+                "--nologo",
+                "--headless",
+                "--nocrashreport",
+                "--nodefault",
+                "--norestore",
+                "--nolockcheck",
+                "--invisible",
+            ]
+            if infilter is not None:
+                cmd.append(f"--infilter={infilter}")
+            cmd += ["--convert-to", convert_to, "--outdir", output_dir, file_path]
+            log.info(f"Starting LibreOffice: {cmd} with timeout {timeout}")
+            try:
+                run_soffice(cmd, timeout)
+            except subprocess.TimeoutExpired as e:
+                raise ConversionTimeout(
+                    f"Conversion to {extension.upper()} timed out"
+                ) from e
+            except Exception as e:
+                raise ProcessingException(
+                    f"Could not be converted to {extension.upper()}"
+                ) from e
 
-            for file_name in os.listdir(pdf_output_dir):
-                if not file_name.endswith(".pdf"):
-                    continue
-                out_file = os.path.join(pdf_output_dir, file_name)
-                if os.stat(out_file).st_size == 0:
-                    continue
-                log.info(f"Successfully converted {out_file}")
-                return out_file
-            raise ProcessingException("Could not be converted to PDF")
-        except Exception as e:
-            raise ProcessingException("Could not be converted to PDF") from e
+        for file_name in os.listdir(output_dir):
+            if not file_name.endswith(f".{extension}"):
+                continue
+            out_file = os.path.join(output_dir, file_name)
+            if os.stat(out_file).st_size == 0:
+                continue
+            return out_file
+        raise ProcessingException(f"Could not be converted to {extension.upper()}")
